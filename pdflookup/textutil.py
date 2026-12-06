@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Iterable
 from functools import lru_cache
 
 import snowballstemmer
@@ -27,7 +28,7 @@ _LIGATURES = str.maketrans(
     }
 )
 
-_TOKEN = re.compile(r"[A-Za-z0-9]+")
+_TOKEN = re.compile(r"[^\W_]+")
 
 _SUBS = (
     ("tion", "shn"),
@@ -119,12 +120,15 @@ def tokenize(text: str) -> list[str]:
     return [piece.lower() for piece in _TOKEN.findall(clean_text(text))]
 
 
-def split_token(text: str) -> list[str]:
+def split_token(text: str, *, keep_punctuation: bool = False) -> list[str]:
     """Split a PDF word into searchable pieces, keeping end punctuation."""
-    raw = clean_text(text).strip()
+    raw = (text if keep_punctuation else clean_text(text)).strip()
     matches = list(_TOKEN.finditer(raw))
     if not matches:
         return []
+    if keep_punctuation:
+        starts = [0, *(match.start() for match in matches[1:]), len(raw)]
+        return [raw[start:end] for start, end in zip(starts, starts[1:])]
     pieces: list[str] = []
     last = len(matches) - 1
     for index, match in enumerate(matches):
@@ -150,9 +154,13 @@ def make_word(
     y1: float,
     block: int,
     line: int,
+    *,
+    joins_previous: bool = False,
+    norm: str | None = None,
 ) -> Word:
-    norms = tokenize(display)
-    norm = norms[0] if norms else ""
+    if norm is None:
+        norms = tokenize(display)
+        norm = norms[0] if norms else ""
     return Word(
         text=display,
         norm=norm,
@@ -165,6 +173,7 @@ def make_word(
         y1=y1,
         block=block,
         line=line,
+        joins_previous=joins_previous,
     )
 
 
@@ -222,5 +231,17 @@ def _emit_chunk(words: list[Word], start: int, end: int, out: list[Sentence]) ->
 def _add_sentence(words: list[Word], start: int, end: int, out: list[Sentence]) -> None:
     if start >= end:
         return
-    text = " ".join(words[i].text for i in range(start, end))
+    text = join_indexed_words(words, range(start, end))
     out.append(Sentence(text=text, page=words[start].page, word_start=start, word_end=end))
+
+
+def join_indexed_words(words: list[Word], indices: Iterable[int]) -> str:
+    pieces: list[str] = []
+    previous = None
+    for index in indices:
+        word = words[index]
+        if previous is not None and (index != previous + 1 or not word.joins_previous):
+            pieces.append(" ")
+        pieces.append(word.text)
+        previous = index
+    return "".join(pieces)

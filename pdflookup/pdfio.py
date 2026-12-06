@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from itertools import groupby
 from pathlib import Path
 
 # Qt has to load before MuPDF. On Windows the two ship overlapping DLLs,
@@ -8,7 +10,10 @@ import PySide6  # noqa: F401
 import pymupdf as fitz
 
 from pdflookup.model import Document, Word
-from pdflookup.textutil import build_sentences, clean_text, make_word, split_token
+from pdflookup.textutil import build_sentences, make_word, split_token
+
+_ACRONYM = r"(?:[A-Z]{2,8}|[A-Z](?: [A-Z]){1,7})"
+_SLASH_ACRONYM = re.compile(rf"(?<!\w)(?P<left>{_ACRONYM}) */ *(?P<right>{_ACRONYM})(?!\w)")
 
 
 def index_pdf(path: str, progress=None, should_stop=None) -> Document | None:
@@ -119,7 +124,7 @@ def _words_on_page(page, page_index: int) -> list[Word]:
     items = []
     for entry in _raw_words(page):
         x0, y0, x1, y1, text, block, line, word_no = entry[:8]
-        text = clean_text(str(text)).strip()
+        text = str(text).strip()
         if not text:
             continue
         x0, y0, x1, y1 = _map_rect(page, float(x0), float(y0), float(x1), float(y1))
@@ -127,26 +132,56 @@ def _words_on_page(page, page_index: int) -> list[Word]:
     items.sort(key=lambda item: (item[5], item[6], item[7]))
     items = merge_line_hyphens(items)
     words: list[Word] = []
-    for text, x0, y0, x1, y1, block, line, _word_no in items:
-        pieces = split_token(text)
-        if not pieces:
-            continue
-        total = sum(len(piece) for piece in pieces) or 1
-        width = max(0.1, x1 - x0)
-        cursor = x0
-        for piece in pieces:
-            piece_width = width * (len(piece) / total)
-            words.append(
-                make_word(
-                    piece,
-                    page_index,
-                    cursor,
-                    y0,
-                    cursor + piece_width,
-                    y1,
-                    block,
-                    line,
-                )
-            )
-            cursor += piece_width
+    for _, line in groupby(items, key=lambda item: (item[5], item[6])):
+        words.extend(_index_line(list(line), page_index))
     return words
+
+
+def _index_line(items: list[tuple], page: int):
+    # Keep display fragments tied to their source boxes. Search can normalize
+    # a spaced initialism without rewriting what appears in the preview.
+    text = " ".join(item[0] for item in items)
+    matches = list(_SLASH_ACRONYM.finditer(text)) if '/' in text else []
+    starts = []
+    offset = 0
+    if matches:
+        for item in items:
+            starts.append(offset)
+            offset += len(item[0]) + 1
+    aliases = {}
+    for alias in matches:
+        indices = [i for i, start in enumerate(starts)
+                   if start < alias.end() and start + len(items[i][0]) > alias.start()]
+        first, last = indices[0], indices[-1]
+        start, end = starts[first], starts[last] + len(items[last][0])
+        if any(c.isalnum() for c in text[start:alias.start()] + text[alias.end():end]):
+            continue
+        aliases[first] = (last, alias, start, end)
+    index = 0
+    while index < len(items):
+        raw, x0, y0, x1, y1, block, line, _ = items[index]
+        if index in aliases:
+            last, alias, start, end = aliases[index]
+            boundary = alias.start('right')
+            for side, lo, hi in (('left', start, boundary), ('right', boundary, end)):
+                rects = []
+                for i in range(index, last + 1):
+                    token, left, top, right, bottom, *_ = items[i]
+                    a = max(lo - starts[i], 0)
+                    b = min(hi - starts[i], len(token))
+                    if a < b:
+                        scale = (right - left) / len(token)
+                        rects.append((left + a * scale, top, left + b * scale, bottom))
+                bounds = (min(r[0] for r in rects), min(r[1] for r in rects),
+                          max(r[2] for r in rects), max(r[3] for r in rects))
+                yield make_word(text[lo:hi], page, *bounds, block, line,
+                                joins_previous=side == 'right', norm=alias[side].replace(' ', '').lower())
+            index = last + 1
+            continue
+        cursor = x0
+        scale = (x1 - x0) / len(raw)
+        for i, piece in enumerate(split_token(raw, keep_punctuation=True)):
+            end = cursor + len(piece) * scale
+            yield make_word(piece, page, cursor, y0, end, y1, block, line, joins_previous=i > 0)
+            cursor = end
+        index += 1

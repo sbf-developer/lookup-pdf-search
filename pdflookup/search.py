@@ -287,6 +287,7 @@ def _search_doc(
     found: list[Match] = []
     total = len(words)
     for start_idx, start_qual in sorted(best_at.items()):
+        start_page = words[start_idx].page
         hits = [start_idx]
         qualities = [start_qual]
         gaps = 0
@@ -298,6 +299,8 @@ def _search_doc(
             found_qual = 0
             limit = min(total - 1, cursor + 1 + budget)
             for index in range(cursor + 1, limit + 1):
+                if words[index].page != start_page:
+                    break
                 qual = expansion.get(words[index].norm, 0)
                 if qual:
                     found_at = index
@@ -330,7 +333,7 @@ def _search_doc(
         found.append(
             Match(
                 doc_index=doc_index,
-                page=words[hits[0]].page,
+                page=start_page,
                 sentence_index=sentence,
                 hits=tuple(hits),
                 score=score,
@@ -456,7 +459,9 @@ def preview_text(doc: Document, match: Match, limit: int) -> str:
         return ""
     parts = [doc.sentences[match.sentence_index].text]
     if match.sentence_index + 1 < len(doc.sentences):
-        parts.append(doc.sentences[match.sentence_index + 1].text)
+        next_sentence = doc.sentences[match.sentence_index + 1]
+        if next_sentence.page == match.page:
+            parts.append(next_sentence.text)
     text = " ".join(part for part in parts if part)
     text = " ".join(text.split())
     if len(text) <= limit:

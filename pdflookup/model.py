@@ -16,6 +16,7 @@ class Word:
     y1: float
     block: int
     line: int
+    joins_previous: bool = False
 
 
 @dataclass(slots=True)

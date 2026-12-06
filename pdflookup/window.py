@@ -36,7 +36,7 @@ from pdflookup.model import Document
 from pdflookup.pdfio import index_pdf
 from pdflookup.search import Match, Prepared, prepare, preview_text, search
 from pdflookup.style import LIGHT, Theme, stylesheet, theme_for
-from pdflookup.textutil import tokenize
+from pdflookup.textutil import join_indexed_words, tokenize
 from pdflookup.view import PageView, ResultDelegate, ResultList, make_logo
 
 
@@ -716,12 +716,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No matches")
             return
         doc = self._searched[match.doc_index].doc
-        rects = [(doc.words[i].x0, doc.words[i].y0, doc.words[i].x1, doc.words[i].y1) for i in match.hits]
+        rects = _page_rects(doc, match)
         self.viewer.show_document(doc, match.page, rects, scroll=True)
         found = _found_text(doc, match)
         self.found_label.setText(found)
         query_norm = " ".join(tokenize(query))
-        found_norm = " ".join(tokenize(found))
+        found_norm = " ".join(doc.words[index].norm for index in match.hits)
         if query_norm and found_norm and query_norm != found_norm:
             self.echo_label.setText(f"Broad match for  {query}")
         elif self.broad_btn.isChecked():
@@ -744,7 +744,7 @@ class MainWindow(QMainWindow):
             match = self.matches[row]
             match_doc = self._searched[match.doc_index].doc
             if match_doc.path == doc.path and match.page == page:
-                rects = [(match_doc.words[i].x0, match_doc.words[i].y0, match_doc.words[i].x1, match_doc.words[i].y1) for i in match.hits]
+                rects = _page_rects(match_doc, match)
         self.viewer.show_document(doc, page, rects, scroll=bool(rects))
 
     def _doc_for_path(self, path: str) -> Document | None:
@@ -979,28 +979,27 @@ def _note(text: str, theme: Theme) -> str:
     return f"<p style='color:{theme.soft}; font-size:14px;'>{html.escape(text)}</p>"
 
 
+def _page_rects(doc: Document, match: Match) -> list[tuple[float, float, float, float]]:
+    words = (doc.words[index] for index in match.hits)
+    return [(word.x0, word.y0, word.x1, word.y1) for word in words if word.page == match.page]
+
+
 def _found_text(doc: Document, match: Match) -> str:
-    words = [_plain(doc.words[index].text) for index in match.hits]
-    if len(words) > 14:
-        return " ".join(words[:14]) + " …"
-    return " ".join(words)
-
-
-def _plain(text: str) -> str:
-    return text.rstrip(".!?")
+    text = join_indexed_words(doc.words, match.hits[:14])
+    return text + " …" if len(match.hits) > 14 else text
 
 
 def _snippet(doc: Document, match: Match) -> str:
     if match.sentence_index < 0 or match.sentence_index >= len(doc.sentences):
         return _found_text(doc, match)
     sentence = doc.sentences[match.sentence_index]
-    words = [doc.words[index].text for index in range(sentence.word_start, sentence.word_end)]
+    words = range(sentence.word_start, sentence.word_end)
     if len(words) <= 18:
-        return " ".join(words)
+        return join_indexed_words(doc.words, words)
     relative = match.hits[0] - sentence.word_start
     start = max(0, relative - 5)
     end = min(len(words), relative + 10)
-    text = " ".join(words[start:end])
+    text = join_indexed_words(doc.words, words[start:end])
     if start:
         text = "… " + text
     if end < len(words):
@@ -1047,9 +1046,7 @@ def _sidebar_html(doc: Document, match: Match, theme: Theme, limit: int) -> str:
 
 
 def _words_width(doc: Document, indices: list[int]) -> int:
-    if not indices:
-        return 0
-    return sum(len(doc.words[index].text) for index in indices) + len(indices) - 1
+    return len(join_indexed_words(doc.words, indices))
 
 
 def _focus_words(doc: Document, start: int, end: int, hits: set[int], limit: int) -> tuple[list[int], bool, bool]:
@@ -1087,15 +1084,18 @@ def _focus_words(doc: Document, start: int, end: int, hits: set[int], limit: int
 
 
 def _span(doc: Document, indices: list[int], hits: set[int], theme: Theme, lead: bool, trail: bool) -> str:
-    bits = ["…"] if lead else []
-    for index in indices:
-        text = html.escape(doc.words[index].text)
+    bits = ["… "] if lead else []
+    for position, index in enumerate(indices):
+        word = doc.words[index]
+        if position and (index != indices[position - 1] + 1 or not word.joins_previous):
+            bits.append(" ")
+        text = html.escape(word.text)
         if index in hits:
             text = f"<span style='background-color:{theme.hit_bg}; color:{theme.hit_fg};'>{text}</span>"
         bits.append(text)
     if trail:
-        bits.append("…")
-    return " ".join(bits)
+        bits.append(" …")
+    return "".join(bits)
 
 
 class SettingsDialog(QDialog):
