@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -12,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from PySide6.QtWidgets import QApplication
 
-from pdflookup.window import MainWindow
+from pdflookup.window import MainWindow, SettingsDialog
 import pymupdf as fitz
 
 
@@ -73,8 +74,11 @@ class AppTests(unittest.TestCase):
             self.assertTrue(window.viewer.canvas.pixmap() is not None)
             self.assertFalse(window.viewer.canvas.pixmap().isNull())
             self._assert_highlight_on_words(window)
+            fitted_scale = window.viewer._render_scale
             window.viewer.zoom_in()
-            window.viewer.zoom_in()
+            self.assertGreater(window.viewer._render_scale, fitted_scale)
+            # Use a fixed zoom for the pan check, since fit depends on viewport width.
+            window.viewer._set_user_scale(1.35)
             self.app.processEvents()
             self.assertGreater(window.viewer.holder.height(), window.viewer.scroll.viewport().height())
             bar = window.viewer.scroll.verticalScrollBar()
@@ -117,6 +121,66 @@ class AppTests(unittest.TestCase):
             self.assertEqual(Path(window.viewer.path).name, "lecture.pdf")
             window.viewer.close_all()
             window.close()
+
+    def test_pdf_navigation_defaults_to_continuous_and_persists_single_page(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"PDFLOOKUP_SESSION_DIR": folder}):
+            path = Path(folder) / "multipage.pdf"
+            with fitz.open() as pdf:
+                for index in range(24):
+                    width, height = (520, 360) if index % 2 else (400, 700)
+                    page = pdf.new_page(width=width, height=height)
+                    page.insert_text((55, 80), "Destination highlight" if index == 23 else f"Page {index + 1}")
+                pdf.save(path)
+
+            window = MainWindow()
+            try:
+                window.show()
+                window.add_paths([str(path)])
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and not window.docs:
+                    self.app.processEvents()
+                    time.sleep(0.02)
+                self.assertTrue(window.docs, "PDF did not finish indexing")
+                viewer = window.viewer
+                self.assertTrue(viewer.continuous)
+                bar = viewer.scroll.verticalScrollBar()
+                viewer._scroll_by(0, -viewer._page_tops[2], False)
+                self.app.processEvents()
+                self.assertEqual(viewer.page, 2)
+                self.assertEqual(viewer.page_label.text(), "3  /  24")
+                self.assertLess(len(viewer._page_images), 8)
+
+                settings = SettingsDialog(window)
+                self.assertEqual(settings.pdf_navigation.currentText(), "Continuous scroll")
+                settings.pdf_navigation.setCurrentIndex(1)
+                self.app.processEvents()
+                self.assertFalse(viewer.continuous)
+                self.assertEqual(viewer.page, 2)
+                bar.setValue(bar.maximum())
+                self.assertEqual(viewer.page, 2)
+                viewer.next_btn.click()
+                self.assertEqual(viewer.page, 3)
+                self.assertEqual(list(viewer._page_images), [3])
+
+                settings.pdf_navigation.setCurrentIndex(0)
+                window.search.setText('"destination"')
+                window.search_timer.stop()
+                window._run_search()
+                self.app.processEvents()
+                self.assertEqual(viewer.page, 23)
+                self.assertEqual(viewer.page_label.text(), "24  /  24")
+                self._assert_highlight_on_words(window)
+                viewer.prev_btn.click()
+                self.assertEqual(viewer.page, 22)
+                settings.pdf_navigation.setCurrentIndex(1)
+            finally:
+                window.close()
+
+            restored = MainWindow()
+            try:
+                self.assertFalse(restored.viewer.continuous)
+            finally:
+                restored.close()
 
     def _assert_highlight_on_words(self, window):
         match = window.matches[0]

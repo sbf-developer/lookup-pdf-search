@@ -13,6 +13,7 @@ Windows may say it protected your PC the first time, because the app is not sign
 To run it from this folder instead, double-click `run.bat`. The first launch installs what it needs. After that it opens straight away.
 
 Add PDFs with **Add PDFs**, or drop them on the window. The last files reopen next time.
+PDF pages scroll continuously by default. In **Settings → PDF Navigation**, choose **Single page (arrows)** to use one page at a time.
 
 ## Search
 

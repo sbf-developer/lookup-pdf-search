@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from dataclasses import dataclass
+from math import ceil
 
 # Qt has to load before MuPDF. On Windows the two ship overlapping DLLs,
 # and importing MuPDF first crashes the process.
@@ -29,6 +32,19 @@ from pdflookup.model import Document
 
 RENDER_BOOST = 2.0
 _CACHE_LIMIT = 8
+_CACHE_BYTES = 96 * 1024 * 1024
+_PAGE_MARGIN = 28
+_PAGE_TOP = 22
+_PAGE_GAP = 18
+
+
+@dataclass(frozen=True, slots=True)
+class PagePlacement:
+    left: int
+    top: int
+    width: int
+    height: int
+    scale: float
 
 
 def make_logo(size: int = 32, *, on_dark: bool = False) -> QPixmap:
@@ -150,11 +166,17 @@ class PageView(QWidget):
         self.page_count = 0
         self.page_sizes: list[tuple[float, float]] = []
         self._rects: list[tuple[float, float, float, float]] = []
-        self._scroll_to_hit = False
+        self._highlight_page: int | None = None
+        self.continuous = True
         self.fit = True
         self.user_scale = 1.35
         self._render_scale = 1.35
-        self._last_key = None
+        self._layout_key = None
+        self._first_page = 0
+        self._placements: list[PagePlacement] = []
+        self._page_tops: list[int] = []
+        self._page_images: dict[int, tuple[QLabel, tuple]] = {}
+        self._positioning = False
         self._cache: OrderedDict = OrderedDict()
         self._docs: dict = {}
 
@@ -167,14 +189,9 @@ class PageView(QWidget):
         self.empty.setText(empty_html(self._theme))
         self.empty.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        self.canvas = QLabel()
-        self.canvas.setAlignment(Qt.AlignCenter)
         self.holder = QWidget()
         self.holder.setObjectName("viewerPanel")
-        holder_layout = QVBoxLayout(self.holder)
-        holder_layout.setContentsMargins(28, 22, 28, 28)
-        holder_layout.addWidget(self.canvas, 0, Qt.AlignHCenter | Qt.AlignTop)
-        holder_layout.addStretch(1)
+        self.holder.setCursor(Qt.OpenHandCursor)
 
         self.scroll = QScrollArea()
         self.scroll.setObjectName("pageScroll")
@@ -185,9 +202,8 @@ class PageView(QWidget):
         self.scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
         self.scroll.setWidget(self.holder)
         self._pan = None
-        for widget in (self.scroll.viewport(), self.holder, self.canvas):
+        for widget in (self.scroll.viewport(), self.holder):
             widget.installEventFilter(self)
-        self.canvas.setCursor(Qt.OpenHandCursor)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self.empty)
@@ -231,8 +247,17 @@ class PageView(QWidget):
 
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
-        self._fit_timer.timeout.connect(self._rerender)
+        self._fit_timer.timeout.connect(self._reflow)
+        self._draw_timer = QTimer(self)
+        self._draw_timer.setSingleShot(True)
+        self._draw_timer.timeout.connect(self._draw_visible_pages)
+        self.scroll.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self._update_footer()
+
+    @property
+    def canvas(self) -> QLabel | None:
+        image = self._page_images.get(self.page)
+        return image[0] if image else None
 
     def _tool(self, text: str, tip: str) -> QPushButton:
         button = QPushButton(text)
@@ -251,10 +276,7 @@ class PageView(QWidget):
             self.empty.setText(empty_html(theme))
 
     def show_message(self, text: str):
-        self.path = ""
-        self.page_count = 0
-        self.page_sizes = []
-        self._rects = []
+        self._clear_document()
         safe = (
             "<div style='text-align:center; font-family:Segoe UI,sans-serif;'>"
             f"<p style='color:{self._theme.soft}; font-size:15px;'>{_escape(text)}</p></div>"
@@ -264,33 +286,44 @@ class PageView(QWidget):
         self._update_footer()
 
     def show_empty(self):
-        self.path = ""
-        self.page_count = 0
-        self.page_sizes = []
-        self._rects = []
+        self._clear_document()
         self.empty.setText(empty_html(self._theme))
         self.stack.setCurrentWidget(self.empty)
         self._update_footer()
+
+    def _clear_document(self):
+        self.path = ""
+        self.page = 0
+        self.page_count = 0
+        self.page_sizes = []
+        self._rects = []
+        self._highlight_page = None
+        self._layout_key = None
+        self._placements.clear()
+        self._page_tops.clear()
+        self._discard_pages()
 
     def show_document(self, doc: Document, page: int, rects, scroll: bool):
         if doc.page_count <= 0:
             self.show_message(doc.error or "Couldn't open this PDF.")
             return
+        same_document = self.path == doc.path
+        page = max(0, min(page, doc.page_count - 1))
+        offset = self._page_offset() if same_document and page == self.page else 0.0
         self.path = doc.path
-        self.page_sizes = list(doc.page_sizes)
+        if not same_document or self.page_sizes != doc.page_sizes:
+            self.page_sizes = list(doc.page_sizes)
+            self._layout_key = None
         self.page_count = doc.page_count
-        self.page = max(0, min(page, self.page_count - 1))
         self._rects = merge_hit_rects(list(rects))
-        self._scroll_to_hit = bool(scroll and self._rects)
+        self._highlight_page = page if self._rects else None
         self.stack.setCurrentWidget(self.scroll)
-        self._update_footer()
-        self._rerender()
+        self._position_page(page, offset, hit=bool(scroll and self._rects), reset_x=not same_document)
 
     def clear_highlights(self):
         self._rects = []
-        self._scroll_to_hit = False
-        if self.path:
-            self._rerender()
+        self._highlight_page = None
+        self._draw_visible_pages()
 
     def close_path(self, path: str):
         source = self._docs.pop(path, None)
@@ -301,6 +334,7 @@ class PageView(QWidget):
             self.show_empty()
 
     def close_all(self):
+        self._clear_document()
         for source in self._docs.values():
             source.close()
         self._docs.clear()
@@ -315,15 +349,21 @@ class PageView(QWidget):
     def fit_width(self):
         self.fit = True
         self.fit_btn.setChecked(True)
-        self._last_key = None
-        self._rerender()
+        self._reflow()
 
     def _set_user_scale(self, scale: float):
         self.fit = False
         self.fit_btn.setChecked(False)
         self.user_scale = min(3.2, max(0.45, scale))
-        self._last_key = None
-        self._rerender()
+        self._reflow()
+
+    def set_continuous(self, continuous: bool):
+        if self.continuous == continuous:
+            return
+        offset = self._page_offset()
+        self.continuous = continuous
+        if self.path:
+            self._position_page(self.page, offset)
 
     def _step(self, delta: int):
         if not self.page_count:
@@ -332,22 +372,18 @@ class PageView(QWidget):
         if target != self.page:
             self.navigated.emit(target)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self.fit and self.path:
-            self._fit_timer.start(40)
-        elif self.path:
-            self._place_page()
-
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.scroll.viewport() and self.path:
+            self._fit_timer.start(30)
         if event.type() == QEvent.Wheel:
+            delta = event.pixelDelta() if not event.pixelDelta().isNull() else event.angleDelta()
             if event.modifiers() & Qt.ControlModifier:
-                if event.angleDelta().y() > 0:
+                if delta.y() > 0:
                     self.zoom_in()
-                elif event.angleDelta().y() < 0:
+                elif delta.y() < 0:
                     self.zoom_out()
                 return True
-            self._scroll_by(event.angleDelta().x(), event.angleDelta().y(), bool(event.modifiers() & Qt.ShiftModifier))
+            self._scroll_by(delta.x(), delta.y(), bool(event.modifiers() & Qt.ShiftModifier))
             return True
         if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             self._pan = (
@@ -355,7 +391,7 @@ class PageView(QWidget):
                 self.scroll.verticalScrollBar().value(),
                 self.scroll.horizontalScrollBar().value(),
             )
-            self.canvas.setCursor(Qt.ClosedHandCursor)
+            self.holder.setCursor(Qt.ClosedHandCursor)
             return True
         if event.type() == QEvent.MouseMove and self._pan is not None:
             origin, vertical, horizontal = self._pan
@@ -365,7 +401,7 @@ class PageView(QWidget):
             return True
         if event.type() == QEvent.MouseButtonRelease and self._pan is not None:
             self._pan = None
-            self.canvas.setCursor(Qt.OpenHandCursor)
+            self.holder.setCursor(Qt.OpenHandCursor)
             return True
         return super().eventFilter(obj, event)
 
@@ -379,61 +415,125 @@ class PageView(QWidget):
             bar = self.scroll.horizontalScrollBar()
             bar.setValue(bar.value() - dx)
 
-    def _place_page(self):
-        margins = self.holder.layout().contentsMargins()
-        content_width = self.canvas.width() + margins.left() + margins.right()
-        content_height = self.canvas.height() + margins.top() + margins.bottom()
+    def _layout_pages(self, page: int):
         viewport = self.scroll.viewport().size()
-        self.holder.resize(max(content_width, viewport.width()), max(content_height, viewport.height()))
-
-    def _current_scale(self) -> float:
-        if not self.page_sizes:
-            return 1.0
-        width = self.page_sizes[self.page][0] or 612
-        if self.fit:
-            available = max(240, self.scroll.viewport().width() - 56)
-            scale = available / width
-        else:
-            scale = self.user_scale
-        return min(3.2, max(0.45, scale))
-
-    def _rerender(self):
-        if not self.path or not self.page_sizes:
+        first_page = 0 if self.continuous else page
+        key = (self.path, self.continuous, first_page, viewport, self.fit, self.user_scale)
+        if key == self._layout_key:
             return
-        scale = self._current_scale()
-        key = (self.path, self.page, round(scale, 3), tuple(self._rects))
-        if key == self._last_key:
-            if self._scroll_to_hit:
-                QTimer.singleShot(0, self._scroll_hit)
-            return
+
+        sizes = self.page_sizes if self.continuous else self.page_sizes[page:page + 1]
+        available = max(240, viewport.width() - 2 * _PAGE_MARGIN)
+        dimensions = []
+        for width, height in sizes:
+            scale = available / max(1.0, width) if self.fit else self.user_scale
+            scale = min(3.2, max(0.45, scale))
+            dimensions.append((max(1, ceil(width * scale)), max(1, ceil(height * scale)), scale))
+
+        content_width = max(viewport.width(), max(width for width, _, _ in dimensions) + 2 * _PAGE_MARGIN)
+        top = _PAGE_TOP
+        placements = []
+        for width, height, scale in dimensions:
+            placements.append(PagePlacement((content_width - width) // 2, top, width, height, scale))
+            top += height + _PAGE_GAP
+
+        last = placements[-1]
+        content_height = last.top + last.height + _PAGE_MARGIN
+        if self.continuous:
+            content_height = max(content_height, last.top - _PAGE_TOP + viewport.height())
+        self._first_page = first_page
+        self._placements = placements
+        self._page_tops = [placement.top for placement in placements]
+        self._layout_key = key
+        self.holder.resize(content_width, max(viewport.height(), content_height))
+
+    def _page_offset(self) -> float:
+        if not self._placements:
+            return 0.0
+        placement = self._placements[self.page - self._first_page]
+        value = self.scroll.verticalScrollBar().value()
+        # Save the position in PDF points so resizing or zooming keeps the same passage in view.
+        return max(0.0, (value - placement.top + _PAGE_TOP) / placement.scale)
+
+    def _reflow(self):
+        if self.path and self.page_sizes:
+            self._position_page(self.page, self._page_offset())
+
+    def _position_page(self, page: int, offset: float, *, hit: bool = False, reset_x: bool = False):
+        self._positioning = True
         try:
-            base = self._base_image(self.path, self.page, scale)
-            if base.isNull():
-                self.show_message("Couldn't draw this page.")
-                return
-            image = self._paint_highlights(base, self._rects, scale)
-        except Exception as exc:
-            self.show_message(f"Couldn't draw this page.\n{exc}")
-            return
-        self._render_scale = scale
-        self._last_key = key
-        dpr = image.devicePixelRatio() or 1
-        self.canvas.setPixmap(QPixmap.fromImage(image))
-        self.canvas.setFixedSize(int(image.width() / dpr), int(image.height() / dpr))
-        self._place_page()
+            self.page = page
+            show_scrollbar = self.continuous and self.page_count > 1
+            policy = Qt.ScrollBarAlwaysOn if show_scrollbar else Qt.ScrollBarAsNeeded
+            self.scroll.setVerticalScrollBarPolicy(policy)
+            self._layout_pages(page)
+            placement = self._placements[page - self._first_page]
+            self._render_scale = placement.scale
+            start = placement.top - _PAGE_TOP
+            y = start + offset * placement.scale
+            if hit:
+                x0, y0, _, _ = self._rects[0]
+                y = max(start, placement.top + y0 * placement.scale - self.scroll.viewport().height() * 0.22)
+                self.scroll.horizontalScrollBar().setValue(round(placement.left + x0 * placement.scale - 40))
+            elif reset_x:
+                self.scroll.horizontalScrollBar().setValue(0)
+            self.scroll.verticalScrollBar().setValue(round(y))
+        finally:
+            self._positioning = False
         self._update_footer()
-        if self._scroll_to_hit:
-            QTimer.singleShot(0, self._scroll_hit)
+        self._draw_visible_pages()
 
-    def _scroll_hit(self):
-        if not self._rects:
+    def _on_scroll(self, top: int):
+        if self._positioning or not self._page_tops or not self.continuous:
             return
-        origin = self.canvas.pos()
-        y = origin.y() + self._rects[0][1] * self._render_scale
-        x = origin.x() + self._rects[0][0] * self._render_scale
-        viewport = self.scroll.viewport()
-        self.scroll.verticalScrollBar().setValue(max(0, int(y - viewport.height() * 0.22)))
-        self.scroll.horizontalScrollBar().setValue(max(0, int(x - 40)))
+        reading_line = top + min(64, max(_PAGE_TOP, self.scroll.viewport().height() // 6))
+        index = max(0, bisect_right(self._page_tops, reading_line) - 1)
+        self.page = index
+        self._render_scale = self._placements[index].scale
+        self._update_footer()
+        self._draw_timer.start(0)
+
+    def _discard_pages(self, keep=()):
+        for page in self._page_images.keys() - keep:
+            label, _ = self._page_images.pop(page)
+            label.hide()
+            label.deleteLater()
+
+    def _draw_visible_pages(self):
+        if not self.path or not self._page_tops:
+            return
+        top = self.scroll.verticalScrollBar().value()
+        bottom = top + self.scroll.viewport().height()
+        # The holder spans the document, while only its visible pages own pixmaps.
+        first = max(0, bisect_right(self._page_tops, top) - 1)
+        last = max(first + 1, bisect_left(self._page_tops, bottom))
+        pages = range(self._first_page + first, self._first_page + last)
+        self._discard_pages(pages)
+        for page in pages:
+            placement = self._placements[page - self._first_page]
+            entry = self._page_images.get(page)
+            if entry is None:
+                label = QLabel(self.holder)
+                label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+                label.setAttribute(Qt.WA_TransparentForMouseEvents)
+            else:
+                label, _ = entry
+            label.setGeometry(placement.left, placement.top, placement.width, placement.height)
+            rects = tuple(self._rects) if page == self._highlight_page else ()
+            key = (self.path, placement.scale, rects)
+            if entry is None or entry[1] != key:
+                try:
+                    base = self._base_image(self.path, page, placement.scale)
+                    if base.isNull():
+                        raise ValueError("Empty page image")
+                    image = self._paint_highlights(base, rects, placement.scale)
+                    label.setPixmap(QPixmap.fromImage(image))
+                    label.setToolTip("")
+                except Exception as exc:
+                    label.setText("Couldn't draw this page.")
+                    label.setToolTip(str(exc))
+                self._page_images[page] = (label, key)
+            label.show()
 
     def _base_image(self, path: str, page: int, scale: float) -> QImage:
         key = (path, page, round(scale, 3))
@@ -456,7 +556,9 @@ class PageView(QWidget):
         image = QImage(data, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
         image.setDevicePixelRatio(RENDER_BOOST)
         self._cache[key] = image
-        while len(self._cache) > _CACHE_LIMIT:
+        while len(self._cache) > _CACHE_LIMIT or (
+            len(self._cache) > 1 and sum(item.sizeInBytes() for item in self._cache.values()) > _CACHE_BYTES
+        ):
             self._cache.popitem(last=False)
         return image
 

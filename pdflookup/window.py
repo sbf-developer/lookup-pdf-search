@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -810,6 +811,10 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self)
         dialog.exec()
 
+    def set_pdf_continuous(self, continuous: bool):
+        self.viewer.set_continuous(continuous)
+        self._save_session()
+
     def set_preview_chars(self, value: int, save: bool = True):
         self.preview_chars = max(80, min(480, int(value)))
         row = self.results.currentRow()
@@ -908,6 +913,7 @@ class MainWindow(QMainWindow):
     def _restore(self):
         data = _load_session()
         self.last_dir = data.get("directory") or ""
+        self.viewer.set_continuous(data.get("pdf_continuous") is not False)
         if data.get("mode") == "exact":
             self.exact_btn.setChecked(True)
         else:
@@ -961,6 +967,7 @@ class MainWindow(QMainWindow):
                 "files": list(dict.fromkeys([doc.path for doc in self.docs] + list(self.known))),
                 "mode": "broad" if self.broad_btn.isChecked() else "exact",
                 "theme": self.theme.name,
+                "pdf_continuous": self.viewer.continuous,
                 "preview_chars": self.preview_chars,
                 "word_distance": self.word_distance,
                 "show_results": self.show_results,
@@ -1139,6 +1146,23 @@ class SettingsDialog(QDialog):
         group.addButton(self.dark_btn, 1)
         group.idClicked.connect(self._on_theme)
         root.addWidget(switch)
+
+        navigation = QLabel("PDF NAVIGATION")
+        navigation.setObjectName("kicker")
+        self.pdf_navigation = QComboBox()
+        self.pdf_navigation.addItem("Continuous scroll", True)
+        self.pdf_navigation.addItem("Single page (arrows)", False)
+        self.pdf_navigation.setCurrentIndex(0 if window.viewer.continuous else 1)
+        self.pdf_navigation.setAccessibleName("PDF navigation")
+        self.pdf_navigation.currentIndexChanged.connect(
+            lambda _index: self.window.set_pdf_continuous(self.pdf_navigation.currentData())
+        )
+        navigation_row = QHBoxLayout()
+        navigation_row.setSpacing(12)
+        navigation_row.addWidget(navigation)
+        navigation_row.addWidget(self.pdf_navigation, 1)
+        root.addSpacing(8)
+        root.addLayout(navigation_row)
 
         panels = QLabel("PANELS")
         panels.setObjectName("kicker")
