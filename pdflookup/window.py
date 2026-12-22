@@ -42,6 +42,8 @@ from pdflookup.view import PageView, ResultDelegate, ResultList, make_logo
 
 
 _ALL_DOCS = 10_000
+_DEFAULT_DISTANCE = 25
+_MAX_DISTANCE = 100
 
 
 def _session_file() -> Path:
@@ -131,7 +133,7 @@ class MainWindow(QMainWindow):
         self._chip_group: QButtonGroup | None = None
         self.theme: Theme = LIGHT
         self.preview_chars = 220
-        self.word_distance = 8
+        self.word_distance = _DEFAULT_DISTANCE
         self.show_results = True
         self.show_lookup = True
         self.results_side = "left"
@@ -263,6 +265,7 @@ class MainWindow(QMainWindow):
         self.results.viewport().setMouseTracking(True)
         self.results.viewport().setAttribute(Qt.WA_Hover, True)
         self.results.setFocusPolicy(Qt.NoFocus)
+        self.results.itemClicked.connect(lambda _item: self.viewer.scroll.setFocus())
         self.results.currentRowChanged.connect(self._show_current)
         left.addWidget(self.results, 1)
 
@@ -380,6 +383,7 @@ class MainWindow(QMainWindow):
         self.search.setFocus()
 
     def closeEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
         self._closing = True
         self._save_session()
         if self.thread is not None and self.thread.isRunning():
@@ -402,6 +406,16 @@ class MainWindow(QMainWindow):
             return super().eventFilter(obj, event)
         key = event.key()
         mods = event.modifiers()
+        scroll = self.viewer.scroll
+        if obj is scroll and key in (Qt.Key_Up, Qt.Key_Down):
+            return False  # Let QScrollArea scroll the focused PDF.
+        if obj is self.search and not self.search.text() and self.viewer.path and mods == Qt.NoModifier:
+            if key in (Qt.Key_Up, Qt.Key_Down) or (
+                not self.viewer.continuous and key in (Qt.Key_Left, Qt.Key_Right)
+            ):
+                scroll.setFocus()
+                QApplication.sendEvent(scroll, event)
+                return True
         if key in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.NoModifier:
             self.move_result(-1 if key == Qt.Key_Up else 1)
             return True
@@ -825,7 +839,7 @@ class MainWindow(QMainWindow):
             self._save_session()
 
     def set_word_distance(self, value: int, save: bool = True):
-        self.word_distance = max(0, min(20, int(value)))
+        self.word_distance = max(0, min(_MAX_DISTANCE, int(value)))
         if self.search.text().strip():
             self._run_search()
         if save:
@@ -921,9 +935,9 @@ class MainWindow(QMainWindow):
         preview = data.get("preview_chars")
         if isinstance(preview, int):
             self.preview_chars = max(80, min(480, preview))
-        distance = data.get("word_distance")
+        distance = data.get("word_distance") if data.get("distance_version") == 2 else None
         if isinstance(distance, int):
-            self.word_distance = max(0, min(20, distance))
+            self.word_distance = max(0, min(_MAX_DISTANCE, distance))
         if isinstance(data.get("show_results"), bool):
             self.show_results = data["show_results"]
         if isinstance(data.get("show_lookup"), bool):
@@ -969,6 +983,7 @@ class MainWindow(QMainWindow):
                 "theme": self.theme.name,
                 "pdf_continuous": self.viewer.continuous,
                 "preview_chars": self.preview_chars,
+                "distance_version": 2,
                 "word_distance": self.word_distance,
                 "show_results": self.show_results,
                 "show_lookup": self.show_lookup,
@@ -1153,6 +1168,7 @@ class SettingsDialog(QDialog):
         self.pdf_navigation.addItem("Continuous scroll", True)
         self.pdf_navigation.addItem("Single page (arrows)", False)
         self.pdf_navigation.setCurrentIndex(0 if window.viewer.continuous else 1)
+        self.pdf_navigation.setToolTip("Click the PDF, then use ↑ ↓ to scroll or ← → to flip single pages.")
         self.pdf_navigation.setAccessibleName("PDF navigation")
         self.pdf_navigation.currentIndexChanged.connect(
             lambda _index: self.window.set_pdf_continuous(self.pdf_navigation.currentData())
@@ -1210,7 +1226,7 @@ class SettingsDialog(QDialog):
         self.distance_value = QLabel()
         self.distance_value.setObjectName("muted")
         self.distance = QSlider(Qt.Horizontal)
-        self.distance.setRange(0, 20)
+        self.distance.setRange(0, _MAX_DISTANCE)
         self.distance.setValue(window.word_distance)
         self.distance.setFixedHeight(28)
         self.distance.valueChanged.connect(self._on_distance)

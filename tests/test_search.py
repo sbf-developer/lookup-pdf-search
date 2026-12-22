@@ -45,6 +45,15 @@ class SearchTests(unittest.TestCase):
         )
         self.prepared = [prepare(self.doc)]
 
+    def test_distance_boundaries(self):
+        for gap in (0, 25, 100):
+            doc = document_from_lines(["alpha " + "note " * gap + "omega."])
+            prepared = [prepare(doc)]
+            for mode in ("exact", "broad"):
+                self.assertTrue(search(prepared, "alpha omega", mode, proximity=gap).matches)
+                if gap:
+                    self.assertFalse(search(prepared, "alpha omega", mode, proximity=gap - 1).matches)
+
     def test_stems_mining_to_mine(self):
         self.assertEqual(stem_token("mining"), stem_token("mine"))
 

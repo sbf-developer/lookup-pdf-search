@@ -6,7 +6,7 @@ A fast desktop app for searching a textbook and slide PDFs during an exam.
 
 ## Download
 
-`Lookup-Windows.zip` is the Windows app, version 1.5.0. It runs on 64-bit Windows 10 and Windows 11. Download it from the [releases page](https://github.com/sbf-developer/lookup-pdf-search/releases), unzip it, and open `Lookup.exe`.
+`Lookup-Windows.zip` is the Windows app, version 1.6.0. It runs on 64-bit Windows 10 and Windows 11. Download it from the [releases page](https://github.com/sbf-developer/lookup-pdf-search/releases), unzip it, and open `Lookup.exe`.
 
 Windows may say it protected your PC the first time, because the app is not signed. Choose More info, then Run anyway.
 
@@ -17,7 +17,9 @@ PDF pages scroll continuously by default. In **Settings → PDF Navigation**, ch
 
 ## Search
 
-Type in the bar. Results update as you type, including halfway through a word: `balanced scoreca` finds `balanced scorecard`. Arrow keys move through hits: the page jumps to the words, and the right panel shows the hit plus the sentences that follow it.
+**Settings → Word distance** allows 0–100 intervening words. The first launch of v1.6 starts at 25, then Lookup remembers your choice.
+
+Type in the bar. Results update as you type, including halfway through a word: `balanced scoreca` finds `balanced scorecard`. In the search box, ↑ ↓ move through hits: the page jumps to the words, and the right panel shows the hit plus the sentences that follow it.
 
 **Broad** is the default. It also finds close wording, so `data mining` matches `data mine`, light typos, and words that sound similar.
 
@@ -27,7 +29,8 @@ Put a word in quotes to keep it whole. `"edi"` finds EDI and not credit, media, 
 
 ## Keys
 
-- ↑ ↓ move through hits
+- Click the PDF or a result, then use ↑ ↓ to scroll or ← → to flip pages in single-page mode.
+- In the search box, ↑ ↓ move through hits.
 - Ctrl+O add PDFs
 - Ctrl+F search
 - Ctrl+B Exact / Broad

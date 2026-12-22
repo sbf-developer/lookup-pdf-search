@@ -76,7 +76,8 @@ def empty_html(theme: Theme) -> str:
 <p style="color:{theme.empty_title}; font-size:22px;">Drop PDFs here</p>
 <p style="color:{theme.muted}; font-size:14px;">Textbook and slides. Search starts as soon as they index.</p>
 <p style="color:{theme.muted}; font-size:13px;">
-Up and Down move through hits<br>
+In search, ↑ ↓ move through hits<br>
+Click the PDF to scroll with ↑ ↓ or flip single pages with ← →<br>
 Ctrl+O adds PDFs<br>
 Ctrl+B switches Exact and Broad<br>
 Ctrl+F focuses search
@@ -194,6 +195,7 @@ class PageView(QWidget):
         self.holder.setCursor(Qt.OpenHandCursor)
 
         self.scroll = QScrollArea()
+        self.scroll.installEventFilter(self)
         self.scroll.setObjectName("pageScroll")
         self.scroll.setWidgetResizable(False)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -368,11 +370,18 @@ class PageView(QWidget):
     def _step(self, delta: int):
         if not self.page_count:
             return
+        self.scroll.setFocus()
         target = min(self.page_count - 1, max(0, self.page + delta))
         if target != self.page:
             self.navigated.emit(target)
 
     def eventFilter(self, obj, event):
+        if obj is self.scroll:
+            if (event.type() == QEvent.KeyPress and not self.continuous
+                    and event.modifiers() == Qt.NoModifier and event.key() in (Qt.Key_Left, Qt.Key_Right)):
+                self._step(1 if event.key() == Qt.Key_Right else -1)
+                return True
+            return False
         if event.type() == QEvent.Resize and obj is self.scroll.viewport() and self.path:
             self._fit_timer.start(30)
         if event.type() == QEvent.Wheel:
@@ -386,6 +395,7 @@ class PageView(QWidget):
             self._scroll_by(delta.x(), delta.y(), bool(event.modifiers() & Qt.ShiftModifier))
             return True
         if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            self.scroll.setFocus(Qt.MouseFocusReason)
             self._pan = (
                 event.globalPosition().toPoint(),
                 self.scroll.verticalScrollBar().value(),

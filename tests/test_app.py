@@ -11,6 +11,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from pdflookup.window import MainWindow, SettingsDialog
@@ -122,6 +124,16 @@ class AppTests(unittest.TestCase):
             window.viewer.close_all()
             window.close()
 
+    def test_upgrade_distance(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"PDFLOOKUP_SESSION_DIR": folder}):
+            (Path(folder) / "session.json").write_text('{"word_distance":20,"pdf_continuous":false}')
+            window = MainWindow()
+            try:
+                self.assertEqual(window.word_distance, 25)
+                self.assertFalse(window.viewer.continuous)
+            finally:
+                window.close()
+
     def test_pdf_navigation_defaults_to_continuous_and_persists_single_page(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"PDFLOOKUP_SESSION_DIR": folder}):
             path = Path(folder) / "multipage.pdf"
@@ -144,6 +156,17 @@ class AppTests(unittest.TestCase):
                 viewer = window.viewer
                 self.assertTrue(viewer.continuous)
                 bar = viewer.scroll.verticalScrollBar()
+                window.search.setFocus()
+                QTest.keyClick(window.search, Qt.Key_Down)
+                self.assertGreater(bar.value(), 0)
+                QTest.keyClick(viewer.scroll, Qt.Key_Up)
+                window.search.setFocus()
+                QTest.mouseClick(viewer.holder, Qt.LeftButton)
+                self.assertTrue(viewer.scroll.hasFocus())
+                QTest.keyClick(viewer.scroll, Qt.Key_Down)
+                self.assertGreater(bar.value(), 0)
+                QTest.keyClick(viewer.scroll, Qt.Key_Up)
+                self.assertEqual(bar.value(), 0)
                 viewer._scroll_by(0, -viewer._page_tops[2], False)
                 self.app.processEvents()
                 self.assertEqual(viewer.page, 2)
@@ -151,6 +174,9 @@ class AppTests(unittest.TestCase):
                 self.assertLess(len(viewer._page_images), 8)
 
                 settings = SettingsDialog(window)
+                self.assertEqual(settings.distance.value(), 25)
+                settings.distance.setValue(101)
+                self.assertEqual(window.word_distance, 100)
                 self.assertEqual(settings.pdf_navigation.currentText(), "Continuous scroll")
                 settings.pdf_navigation.setCurrentIndex(1)
                 self.app.processEvents()
@@ -158,6 +184,16 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(viewer.page, 2)
                 bar.setValue(bar.maximum())
                 self.assertEqual(viewer.page, 2)
+                QTest.keyClick(viewer.scroll, Qt.Key_Right)
+                self.assertEqual(viewer.page, 3)
+                QTest.keyClick(viewer.scroll, Qt.Key_Left)
+                self.assertEqual(viewer.page, 2)
+                window.search.setFocus()
+                window.search.setText("abc")
+                QTest.keyClick(window.search, Qt.Key_Left)
+                self.assertEqual(window.search.cursorPosition(), 2)
+                self.assertEqual(viewer.page, 2)
+                window.search.clear()
                 viewer.next_btn.click()
                 self.assertEqual(viewer.page, 3)
                 self.assertEqual(list(viewer._page_images), [3])
@@ -173,11 +209,16 @@ class AppTests(unittest.TestCase):
                 viewer.prev_btn.click()
                 self.assertEqual(viewer.page, 22)
                 settings.pdf_navigation.setCurrentIndex(1)
+                for _ in range(2):
+                    QTest.keyClick(viewer.scroll, Qt.Key_Right)
+                self.assertEqual(viewer.page, 23)
+                self._assert_highlight_on_words(window)
             finally:
                 window.close()
 
             restored = MainWindow()
             try:
+                self.assertEqual(restored.word_distance, 100)
                 self.assertFalse(restored.viewer.continuous)
             finally:
                 restored.close()
